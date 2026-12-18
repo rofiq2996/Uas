@@ -2961,9 +2961,16 @@
 
       // Jika kita adalah PLAYER, terima update state room & sinyal tutup room dari Host
       if (App.role === 'PLAYER') {
-        if ((msg.type === 'ROOM_CLOSED' || msg.type === 'ROOM_CLOSE') && msg.payload && msg.payload.pin === App.me.enteredPin) {
-          // Saat terhubung ke Cloud Firestore, jadikan Firestore sebagai sumber kebenaran status tutup ruang
+        if (msg.type === 'ROOM_CLOSE' && msg.payload && msg.payload.pin === App.me.enteredPin) {
           if (App.me.usingFirestore) {
+            return;
+          }
+          forceKickPlayerToLanding(msg.payload.reason || 'Dosen/Pengawas telah menutup sesi CBT.');
+          return;
+        }
+        if (msg.type === 'ROOM_CLOSED' && msg.payload && msg.payload.pin === App.me.enteredPin) {
+          // Saat terhubung ke Cloud Firestore atau belum terkonfirmasi di memori WS, abaikan sinyal penutupan sementara
+          if (App.me.usingFirestore || !App.me.confirmedInWsRoom) {
             return;
           }
           forceKickPlayerToLanding(msg.payload.reason || 'Dosen/Pengawas telah menutup sesi CBT.');
@@ -3043,6 +3050,7 @@
     window.addEventListener('storage', (e) => {
       if (e.key === STORAGE_ROOM_KEY && App.role === 'PLAYER') {
         if (!e.newValue && App.me.enteredPin) {
+          if (App.me.usingFirestore) return;
           forceKickPlayerToLanding('Dosen/Pengawas telah menutup sesi CBT.');
           return;
         }
@@ -4418,10 +4426,32 @@
           if (!sess || !sess.room || !sess.room.pin) return;
           bindHostFirestorePlayers(sess.room.pin);
           if (options.skipRoomRepublish) {
-            sess.cloudStatus = 'synced';
-            if (sess.id === App.activeSessionId) {
-              App.roomCloudStatus = 'synced';
-              updateHostPinStatusBadge();
+            const fbCheck = window.QuranCbtFirebase;
+            if ((sess.room.phase === 'LOBBY' || sess.room.phase === 'QUESTION') && fbCheck && typeof fbCheck.playerLookupRoom === 'function') {
+              fbCheck.playerLookupRoom(sess.room.pin)
+                .then(cloudRoom => {
+                  if (!cloudRoom || cloudRoom.phase !== sess.room.phase) {
+                    syncRoomToAll({ cloud: true }, sess);
+                    if (sess.room.phase === 'QUESTION' && typeof fbCheck.hostPublishRoomQuestions === 'function') {
+                      fbCheck.hostPublishRoomQuestions(sess.room.pin, sess.room.questions || []).catch(() => {});
+                    }
+                  } else {
+                    sess.cloudStatus = 'synced';
+                    if (sess.id === App.activeSessionId) {
+                      App.roomCloudStatus = 'synced';
+                      updateHostPinStatusBadge();
+                    }
+                  }
+                })
+                .catch(() => {
+                  syncRoomToAll({ cloud: true }, sess);
+                });
+            } else {
+              sess.cloudStatus = 'synced';
+              if (sess.id === App.activeSessionId) {
+                App.roomCloudStatus = 'synced';
+                updateHostPinStatusBadge();
+              }
             }
           } else if (sess.room.phase === 'LOBBY' || sess.room.phase === 'QUESTION') {
             syncRoomToAll({ cloud: true }, sess);
@@ -7125,12 +7155,14 @@
       const sess = sessionOverride || getActiveHostSession();
       const targetRoom = (sess && sess.room) ? sess.room : App.room;
       const isActiveViewed = !sess || sess.id === App.activeSessionId;
-      if (targetRoom.phase !== 'LOBBY') return;
+      if (!player || !player.id || (targetRoom.phase !== 'LOBBY' && targetRoom.phase !== 'QUESTION')) return;
       const exists = targetRoom.players.find(p => p.id === player.id);
       if (!exists) {
         const resolvedNim = extractNimFromPlayer(player);
+        const safeAv = (player.avatar && player.avatar.bg && player.avatar.emoji) ? player.avatar : AVATARS[0];
         const newPlayer = {
           ...player,
+          avatar: safeAv,
           nim: resolvedNim || player.nim || '',
           className: player.className || '',
           score: 0,
@@ -7152,7 +7184,7 @@
         };
         targetRoom.players.push(newPlayer);
         SoundFX.join();
-        showToast(`${player.avatar.emoji} ${player.name}${newPlayer.nim ? ` (${newPlayer.nim})` : ''} bergabung ke ${sess ? sess.label : 'ruang ujian'}!`, 'info');
+        showToast(`${safeAv.emoji} ${player.name}${newPlayer.nim ? ` (${newPlayer.nim})` : ''} bergabung ke ${sess ? sess.label : 'ruang ujian'}!`, 'info');
         syncRoomToAll({ cloud: false }, sess);
         if (isActiveViewed || App.screen === 'HOST_LOBBY' || App.screen === 'HOST_QUESTION' || App.screen === 'HOST_FINAL') {
           render();
@@ -8794,6 +8826,12 @@
                 App.me.usingFirestore = true;
                 bindStudentFirestoreRoom(pin);
               }
+              const meMissingInCloud = Array.isArray(cloudRoom.players) && !cloudRoom.players.some(p => p.id === App.me.id);
+              if ((App.me.needsCloudJoinSync || (App.screen === 'PLAYER_LOBBY' && meMissingInCloud)) && App.me.pendingJoinPlayer && typeof fb.playerJoinRoom === 'function') {
+                fb.playerJoinRoom(pin, App.me.pendingJoinPlayer)
+                  .then(() => { App.me.needsCloudJoinSync = false; })
+                  .catch(() => {});
+              }
               const prevPhase = App.room.phase;
               const prevStart = App.room.questionStartTime;
               const shouldApply =
@@ -8836,7 +8874,7 @@
             });
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             if (res.status === 404 && ct.includes('application/json')) {
-              if (!App.me.usingFirestore) {
+              if (!App.me.usingFirestore && App.me.confirmedInWsRoom) {
                 forceKickPlayerToLanding('Dosen/Pengawas telah menutup sesi ujian CBT.');
               }
               return;
@@ -9276,12 +9314,15 @@
       App.me.joinedLobbyAt = Date.now();
       resetStudentExamState();
 
+      const safeAvatar = (App.me.avatar && App.me.avatar.bg && App.me.avatar.emoji) ? App.me.avatar : AVATARS[0];
+      App.me.avatar = safeAvatar;
+
       const myPlayerPayload = {
         id: App.me.id,
         name: App.me.name,
         nim: App.me.nim,
         className: App.me.className,
-        avatar: App.me.avatar
+        avatar: safeAvatar
       };
 
       const fullPlayerObj = {
@@ -9304,15 +9345,27 @@
         violationCount: 0
       };
 
+      App.me.pendingJoinPlayer = fullPlayerObj;
+      App.me.needsCloudJoinSync = false;
+
       let sentPlayerJoinViaWs = false;
       if (!alreadyInRoom && (foundRoom.phase === 'LOBBY' || foundRoom.phase === 'QUESTION')) {
         if (!Array.isArray(App.room.players)) App.room.players = [];
         App.room.players.push(fullPlayerObj);
         if (viaFirestore && window.QuranCbtFirebase) {
-          try {
-            await window.QuranCbtFirebase.playerJoinRoom(targetPin, fullPlayerObj);
-          } catch (joinErr) {
-            showToast('Gagal mendaftarkan peserta ke ruang Cloud. Mencoba jalur alternatif...', 'warn');
+          let joinedCloud = false;
+          for (let attempt = 0; attempt < 2 && !joinedCloud; attempt++) {
+            try {
+              await window.QuranCbtFirebase.playerJoinRoom(targetPin, fullPlayerObj);
+              joinedCloud = true;
+            } catch (joinErr) {
+              if (attempt === 0) {
+                await new Promise(r => setTimeout(r, 350));
+              }
+            }
+          }
+          if (!joinedCloud) {
+            App.me.needsCloudJoinSync = true;
           }
         }
         broadcastEvent('PLAYER_JOIN', {
@@ -13849,14 +13902,15 @@
       const packTitle = (pack && pack.title) || App.room.packTitle || 'CBT Studi Qur\'an';
       const players = Array.isArray(App.room.players) ? App.room.players : [];
       const totalQ = App.room.totalQuestions || (Array.isArray(App.room.questions) ? App.room.questions.length : 0);
+      const myAvatar = (App.me.avatar && App.me.avatar.bg && App.me.avatar.emoji) ? App.me.avatar : AVATARS[0];
 
       return `
         <div class="w-full max-w-3xl mx-auto space-y-4 sm:space-y-5 animate-pop">
           <!-- Kartu Status Peserta & Ruang CBT -->
           <div class="glass-card rounded-3xl p-5 sm:p-6 border border-slate-200/90 shadow-sm text-slate-900">
             <div class="flex items-center gap-4">
-              <div class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-gradient-to-br ${App.me.avatar.bg} flex items-center justify-center text-4xl sm:text-5xl shadow-md border-2 border-slate-100 shrink-0 animate-float">
-                ${App.me.avatar.emoji}
+              <div class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-gradient-to-br ${myAvatar.bg} flex items-center justify-center text-4xl sm:text-5xl shadow-md border-2 border-slate-100 shrink-0 animate-float">
+                ${myAvatar.emoji}
               </div>
               <div class="min-w-0 flex-1 text-left">
                 <p class="text-xs sm:text-sm font-extrabold text-teal-700 tabular-nums">
@@ -13894,18 +13948,19 @@
 
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3 max-h-[46dvh] sm:max-h-[360px] overflow-y-auto pr-0.5">
               ${players.map((p, idx) => {
-                const isMe = p.id === App.me.id;
+                const isMe = p && p.id === App.me.id;
+                const pAvatar = (p && p.avatar && p.avatar.bg && p.avatar.emoji) ? p.avatar : AVATARS[0];
                 return `
                   <div class="flex items-center gap-2.5 p-2.5 sm:p-3 rounded-2xl border transition animate-pop ${isMe ? 'bg-teal-50 border-teal-400 shadow-sm' : 'bg-slate-50 border-slate-200'}">
-                    <span class="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br ${p.avatar.bg} flex items-center justify-center text-xl sm:text-2xl shrink-0 shadow-sm">
-                      ${p.avatar.emoji}
+                    <span class="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br ${pAvatar.bg} flex items-center justify-center text-xl sm:text-2xl shrink-0 shadow-sm">
+                      ${pAvatar.emoji}
                     </span>
                     <div class="min-w-0 flex-1 text-left">
                       <p class="font-extrabold text-xs sm:text-sm text-slate-900 truncate">
-                        ${escapeHtml(p.name)}
+                        ${escapeHtml((p && p.name) || 'Mahasiswa')}
                       </p>
                       <p class="text-[10px] sm:text-[11px] font-bold ${isMe ? 'text-teal-700' : 'text-slate-500'}">
-                        ${isMe ? 'Anda · #' + (idx + 1) : (p.isBot ? 'Uji Coba · #' + (idx + 1) : 'Mahasiswa · #' + (idx + 1))}
+                        ${isMe ? 'Anda · #' + (idx + 1) : (p && p.isBot ? 'Uji Coba · #' + (idx + 1) : 'Mahasiswa · #' + (idx + 1))}
                       </p>
                     </div>
                   </div>

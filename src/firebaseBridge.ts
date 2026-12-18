@@ -1754,6 +1754,15 @@ class QuranCbtFirebaseBridge {
             await batch.commit();
             this.liveRoomHostSecrets.set(pin, { hostUid, hostKey });
             this.persistHostSecrets();
+
+            if (mutableFields.phase !== 'LOBBY') {
+              const phaseBatch = writeBatch(db);
+              const phaseAuthorized = await this.attachHostAuthUpdate(phaseBatch, pin);
+              if (phaseAuthorized) {
+                phaseBatch.update(roomRef, mutableFields);
+                await phaseBatch.commit();
+              }
+            }
           }
 
           this.activeLiveRoomCreatedPins.add(pin);

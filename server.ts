@@ -1140,13 +1140,13 @@ async function startServer() {
         const entry = attachClientToRoom(ws, pin, 'PLAYER', String(player.id));
         if (!entry) {
           sendJson(ws, {
-            type: 'ROOM_CLOSED',
-            payload: { pin, reason: 'Room dengan PIN tersebut sudah ditutup atau tidak ditemukan.' },
+            type: 'ROOM_NOT_FOUND',
+            payload: { pin, reason: 'Room belum ada di memori server WS.' },
           });
           return;
         }
-        if (entry.state.phase !== 'LOBBY') {
-          sendJson(ws, { type: 'ERROR', payload: { message: 'Game dengan PIN tersebut sudah dimulai atau selesai.' } });
+        if (entry.state.phase !== 'LOBBY' && entry.state.phase !== 'QUESTION') {
+          sendJson(ws, { type: 'ERROR', payload: { message: 'Game dengan PIN tersebut sudah selesai atau ditutup.' } });
           return;
         }
 
